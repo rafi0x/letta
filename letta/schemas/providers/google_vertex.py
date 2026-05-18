@@ -1,12 +1,14 @@
+import os
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from letta.constants import DEFAULT_EMBEDDING_CHUNK_SIZE
 from letta.schemas.embedding_config import EmbeddingConfig
 from letta.schemas.enums import ProviderCategory, ProviderType
 from letta.schemas.llm_config import LLMConfig
 from letta.schemas.providers.base import Provider
+from letta.settings import model_settings
 
 
 # TODO (cliandy): GoogleVertexProvider uses hardcoded models vs Gemini fetches from API
@@ -15,6 +17,16 @@ class GoogleVertexProvider(Provider):
     provider_category: ProviderCategory = Field(ProviderCategory.base, description="The category of the provider (base or byok)")
     google_cloud_project: str = Field(..., description="GCP project ID for the Google Vertex API.")
     google_cloud_location: str = Field(..., description="GCP region for the Google Vertex API.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_env_defaults(cls, data):
+        if isinstance(data, dict):
+            if not data.get("google_cloud_project"):
+                data["google_cloud_project"] = model_settings.google_cloud_project or os.environ.get("GOOGLE_CLOUD_PROJECT")
+            if not data.get("google_cloud_location"):
+                data["google_cloud_location"] = model_settings.google_cloud_location or os.environ.get("GOOGLE_CLOUD_LOCATION")
+        return data
 
     def get_default_max_output_tokens(self, model_name: str) -> int:
         """Get the default max output tokens for Google Vertex models."""
