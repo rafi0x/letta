@@ -12,6 +12,7 @@ from letta.llm_api.together_client import TogetherClient
 from letta.llm_api.zai_client import ZAIClient
 from letta.schemas.enums import ProviderCategory
 from letta.schemas.llm_config import LLMConfig
+from letta.settings import model_settings
 
 
 def _make_byok_llm_config(model_endpoint_type: str, model_endpoint: str) -> LLMConfig:
@@ -142,10 +143,38 @@ def test_google_vertex_client_uses_byok_override_key():
 
     client.get_byok_overrides = MagicMock(return_value=("sk-byok-vertex", None, None))
 
-    with patch("letta.llm_api.google_vertex_client.Client") as mock_vertex_client:
-        client._get_client(llm_config)
+    with patch.object(model_settings, "google_application_credentials", "/tmp/vertex-sa.json"):
+        with (
+            patch("letta.llm_api.google_vertex_client.service_account.Credentials.from_service_account_file") as mock_sa,
+            patch("letta.llm_api.google_vertex_client.Client") as mock_vertex_client,
+        ):
+            client._get_client(llm_config)
 
     assert mock_vertex_client.call_args.kwargs["api_key"] == "sk-byok-vertex"
+    mock_sa.assert_not_called()
+
+
+def test_google_vertex_client_uses_service_account_credentials():
+    client = GoogleVertexClient()
+    llm_config = _make_byok_llm_config("google_vertex", "https://unused")
+
+    client.get_byok_overrides = MagicMock(return_value=(None, None, None))
+
+    with patch.object(model_settings, "google_application_credentials", "/tmp/vertex-sa.json"):
+        with (
+            patch("letta.llm_api.google_vertex_client.service_account.Credentials.from_service_account_file") as mock_sa,
+            patch("letta.llm_api.google_vertex_client.Client") as mock_vertex_client,
+        ):
+            mock_creds = MagicMock()
+            mock_sa.return_value = mock_creds
+
+            client._get_client(llm_config)
+
+    assert mock_vertex_client.call_args.kwargs["credentials"] == mock_creds
+    mock_sa.assert_called_once_with(
+        "/tmp/vertex-sa.json",
+        scopes=["https://www.googleapis.com/auth/cloud-platform"],
+    )
 
 
 def test_azure_client_uses_byok_override_key():

@@ -221,6 +221,10 @@ class ModelSettings(BaseSettings):
     # google vertex
     google_cloud_project: Optional[str] = None
     google_cloud_location: Optional[str] = None
+    google_application_credentials: Optional[str] = Field(
+        default=None,
+        description="Path to a Google service account JSON file for Vertex AI authentication (GOOGLE_APPLICATION_CREDENTIALS).",
+    )
 
     # together
     together_api_key: Optional[str] = None

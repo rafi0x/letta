@@ -534,7 +534,8 @@ class SyncServer(object):
         request: CreateAgent,
         actor: User,
     ) -> AgentState:
-        if request.llm_config is None:
+        llm_config = request.llm_config if "llm_config" in request.model_fields_set else None
+        if llm_config is None:
             additional_config_params = {}
             if request.model is None:
                 if settings.default_llm_handle is None:
@@ -557,10 +558,13 @@ class SyncServer(object):
             config_params = {
                 "handle": handle,
                 "context_window_limit": request.context_window_limit,
-                "max_tokens": request.max_tokens,
-                "max_reasoning_tokens": request.max_reasoning_tokens,
-                "enable_reasoner": request.enable_reasoner,
             }
+            if "max_tokens" in request.model_fields_set:
+                config_params["max_tokens"] = request.max_tokens
+            if "max_reasoning_tokens" in request.model_fields_set:
+                config_params["max_reasoning_tokens"] = request.max_reasoning_tokens
+            if "enable_reasoner" in request.model_fields_set:
+                config_params["enable_reasoner"] = request.enable_reasoner
             log_event(name="start get_llm_config_from_handle", attributes=config_params)
             request.llm_config = await self.get_llm_config_from_handle_async(actor=actor, **config_params)
             log_event(name="end get_llm_config_from_handle", attributes=config_params)
@@ -578,14 +582,17 @@ class SyncServer(object):
                 update_llm_config_params.pop("max_tokens", None)
             request.llm_config = request.llm_config.model_copy(update=update_llm_config_params)
 
+        llm_config = request.llm_config
+
         # Copy parallel_tool_calls from request to llm_config if provided
-        if request.parallel_tool_calls is not None:
-            request.llm_config.parallel_tool_calls = request.parallel_tool_calls
+        if "parallel_tool_calls" in request.model_fields_set and request.parallel_tool_calls is not None:
+            llm_config.parallel_tool_calls = request.parallel_tool_calls
 
-        if request.reasoning is None:
-            request.reasoning = request.llm_config.enable_reasoner or request.llm_config.put_inner_thoughts_in_kwargs
+        if "reasoning" in request.model_fields_set and request.reasoning is None:
+            request.reasoning = llm_config.enable_reasoner or llm_config.put_inner_thoughts_in_kwargs
 
-        if request.embedding_config is None:
+        embedding_config = request.embedding_config if "embedding_config" in request.model_fields_set else None
+        if embedding_config is None:
             if request.embedding is None:
                 if settings.default_embedding_handle is not None:
                     request.embedding = settings.default_embedding_handle

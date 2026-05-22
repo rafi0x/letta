@@ -138,6 +138,26 @@ class LLMConfig(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def normalize_google_vertex_model(cls, values):
+        model = values.get("model")
+        model_endpoint_type = values.get("model_endpoint_type")
+
+        if not model or model_endpoint_type != "google_vertex":
+            return values
+
+        normalized = model.replace("/publishers/google_vertex/", "/publishers/google/")
+        normalized = normalized.replace("publishers/google_vertex/", "publishers/google/")
+
+        if normalized.startswith("google_vertex/"):
+            normalized = normalized.split("/", 1)[-1]
+
+        if normalized != model:
+            values["model"] = normalized
+
+        return values
+
+    @model_validator(mode="before")
+    @classmethod
     def redirect_deprecated_google_models(cls, values):
         model = values.get("model")
         model_endpoint_type = values.get("model_endpoint_type")

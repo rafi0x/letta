@@ -15,6 +15,7 @@ from google.genai.types import (
     ThinkingConfig,
     ToolConfig,
 )
+from google.oauth2 import service_account
 
 from letta.constants import NON_USER_MSG_PREFIX
 from letta.errors import (
@@ -39,6 +40,7 @@ from letta.local_llm.json_parser import clean_json_string_extra_backslash
 from letta.log import get_logger
 from letta.otel.tracing import trace_method
 from letta.schemas.agent import AgentType
+from letta.schemas.embedding_config import EmbeddingConfig
 from letta.schemas.enums import ProviderCategory
 from letta.schemas.llm_config import LLMConfig
 from letta.schemas.message import Message as PydanticMessage
@@ -55,6 +57,26 @@ class GoogleVertexClient(LLMClientBase):
     MAX_RETRIES = model_settings.gemini_max_retries
     provider_label = "Google Vertex"
 
+    def _get_vertex_credentials(self):
+        service_account_path = model_settings.google_application_credentials
+        if not service_account_path:
+            return None
+        try:
+            return service_account.Credentials.from_service_account_file(
+                service_account_path,
+                scopes=["https://www.googleapis.com/auth/cloud-platform"],
+            )
+        except FileNotFoundError as exc:
+            raise LLMAuthenticationError(
+                message=f"{self._provider_prefix()} Service account file not found: {service_account_path}",
+                code=ErrorCode.UNAUTHENTICATED,
+            ) from exc
+        except (ValueError, Exception) as exc:
+            raise LLMAuthenticationError(
+                message=f"{self._provider_prefix()} Failed to load service account credentials: {service_account_path}",
+                code=ErrorCode.UNAUTHENTICATED,
+            ) from exc
+
     def _get_client(self, llm_config: Optional[LLMConfig] = None):
         timeout_ms = int(settings.llm_request_timeout_seconds * 1000)
         if llm_config:
@@ -64,12 +86,16 @@ class GoogleVertexClient(LLMClientBase):
                     api_key=api_key,
                     http_options=HttpOptions(timeout=timeout_ms),
                 )
-        return Client(
-            vertexai=True,
-            project=model_settings.google_cloud_project,
-            location=model_settings.google_cloud_location,
-            http_options=HttpOptions(api_version="v1", timeout=timeout_ms),
-        )
+        credentials = self._get_vertex_credentials()
+        client_kwargs = {
+            "vertexai": True,
+            "project": model_settings.google_cloud_project,
+            "location": model_settings.google_cloud_location,
+            "http_options": HttpOptions(api_version="v1", timeout=timeout_ms),
+        }
+        if credentials:
+            client_kwargs["credentials"] = credentials
+        return Client(**client_kwargs)
 
     async def _get_client_async(self, llm_config: Optional[LLMConfig] = None):
         timeout_ms = int(settings.llm_request_timeout_seconds * 1000)
@@ -80,18 +106,34 @@ class GoogleVertexClient(LLMClientBase):
                     api_key=api_key,
                     http_options=HttpOptions(timeout=timeout_ms),
                 )
-        return Client(
-            vertexai=True,
-            project=model_settings.google_cloud_project,
-            location=model_settings.google_cloud_location,
-            http_options=HttpOptions(api_version="v1", timeout=timeout_ms),
-        )
+        credentials = self._get_vertex_credentials()
+        client_kwargs = {
+            "vertexai": True,
+            "project": model_settings.google_cloud_project,
+            "location": model_settings.google_cloud_location,
+            "http_options": HttpOptions(api_version="v1", timeout=timeout_ms),
+        }
+        if credentials:
+            client_kwargs["credentials"] = credentials
+        return Client(**client_kwargs)
 
     def _provider_prefix(self) -> str:
         return f"[{self.provider_label}]"
 
     def _provider_name(self) -> str:
         return self.provider_label
+
+    def _normalize_model_name(self, model: Optional[str]) -> Optional[str]:
+        if not model:
+            return None
+
+        normalized = model.replace("/publishers/google_vertex/", "/publishers/google/")
+        normalized = normalized.replace("publishers/google_vertex/", "publishers/google/")
+
+        if normalized.startswith("google_vertex/"):
+            normalized = normalized.split("/", 1)[-1]
+
+        return normalized
 
     @trace_method
     def request(self, request_data: dict, llm_config: LLMConfig) -> dict:
@@ -101,7 +143,7 @@ class GoogleVertexClient(LLMClientBase):
         try:
             client = self._get_client(llm_config)
             response = client.models.generate_content(
-                model=llm_config.model,
+                model=self._normalize_model_name(llm_config.model),
                 contents=request_data["contents"],
                 config=request_data["config"],
             )
@@ -138,7 +180,7 @@ class GoogleVertexClient(LLMClientBase):
         while should_retry and retry_count <= self.MAX_RETRIES:
             try:
                 response = await client.aio.models.generate_content(
-                    model=llm_config.model,
+                    model=self._normalize_model_name(llm_config.model),
                     contents=request_data["contents"],
                     config=request_data["config"],
                 )
@@ -209,7 +251,7 @@ class GoogleVertexClient(LLMClientBase):
 
         try:
             response = await client.aio.models.generate_content_stream(
-                model=llm_config.model,
+                model=self._normalize_model_name(llm_config.model),
                 contents=request_data["contents"],
                 config=request_data["config"],
             )
@@ -242,6 +284,61 @@ class GoogleVertexClient(LLMClientBase):
             raise self.handle_llm_error(e, llm_config=llm_config)
         except errors.APIError as e:
             raise self.handle_llm_error(e, llm_config=llm_config)
+
+    def _extract_embeddings(self, response: object) -> List[List[float]]:
+        embeddings = None
+        if hasattr(response, "embeddings"):
+            embeddings = response.embeddings
+        elif isinstance(response, dict):
+            embeddings = response.get("embeddings") or response.get("embedding")
+
+        if embeddings is None:
+            return []
+
+        if isinstance(embeddings, dict) and "values" in embeddings:
+            embeddings = [embeddings]
+
+        results: List[List[float]] = []
+        for embedding in embeddings:
+            if hasattr(embedding, "values"):
+                results.append(list(embedding.values))
+            elif isinstance(embedding, dict) and "values" in embedding:
+                results.append(list(embedding["values"]))
+            elif isinstance(embedding, list):
+                results.append(list(embedding))
+            else:
+                raise ValueError("Unsupported embedding response format")
+
+        return results
+
+    @trace_method
+    async def request_embeddings(self, inputs: List[str], embedding_config: EmbeddingConfig) -> List[List[float]]:
+        if not inputs:
+            return []
+
+        client = await self._get_client_async()
+        batch_size = max(1, embedding_config.batch_size or len(inputs))
+        results: List[List[float]] = []
+
+        for start in range(0, len(inputs), batch_size):
+            batch = inputs[start : start + batch_size]
+            try:
+                response = await client.aio.models.embed_content(
+                    model=self._normalize_model_name(embedding_config.embedding_model),
+                    contents=batch,
+                )
+            except Exception as exc:
+                raise self.handle_llm_error(exc)
+
+            batch_embeddings = self._extract_embeddings(response)
+            if len(batch_embeddings) != len(batch):
+                raise LLMServerError(
+                    message=f"{self._provider_prefix()} Embedding response size mismatch",
+                    code=ErrorCode.INTERNAL_SERVER_ERROR,
+                )
+            results.extend(batch_embeddings)
+
+        return results
 
     @staticmethod
     def add_dummy_model_messages(messages: List[dict]) -> List[dict]:

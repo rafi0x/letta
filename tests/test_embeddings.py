@@ -1,12 +1,13 @@
 import glob
 import json
 import os
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from letta.config import LettaConfig
 from letta.llm_api.llm_client import LLMClient
+from letta.llm_api.google_vertex_client import GoogleVertexClient
 from letta.llm_api.openai_client import OpenAIClient
 from letta.schemas.embedding_config import EmbeddingConfig
 from letta.server.server import SyncServer
@@ -64,6 +65,37 @@ async def test_embeddings(embedding_config: EmbeddingConfig, default_user):
     embeddings = await embedding_client.request_embeddings([test_input], embedding_config)
     assert len(embeddings) == 1
     assert len(embeddings[0]) == embedding_config.embedding_dim
+
+
+@pytest.mark.asyncio
+async def test_google_vertex_embeddings(default_user):
+    embedding_config = EmbeddingConfig(
+        embedding_endpoint_type="google_vertex",
+        embedding_model="text-embedding-004",
+        embedding_dim=3,
+    )
+
+    client = GoogleVertexClient(actor=default_user)
+
+    with patch("letta.llm_api.google_vertex_client.Client") as mock_client:
+        mock_instance = MagicMock()
+        mock_client.return_value = mock_instance
+
+        mock_response = MagicMock()
+        mock_response.embeddings = [
+            MagicMock(values=[0.1, 0.2, 0.3]),
+            MagicMock(values=[0.4, 0.5, 0.6]),
+        ]
+        mock_instance.aio.models.embed_content = AsyncMock(return_value=mock_response)
+
+        inputs = ["first", "second"]
+        embeddings = await client.request_embeddings(inputs, embedding_config)
+
+    assert embeddings == [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]
+    mock_instance.aio.models.embed_content.assert_called_once_with(
+        model="text-embedding-004",
+        contents=inputs,
+    )
 
 
 @pytest.mark.asyncio

@@ -338,33 +338,48 @@ class AgentManager:
         ignore_invalid_tools: bool = False,
     ) -> PydanticAgentState:
         # validate required configs
-        if not agent_create.llm_config:
+        llm_config = agent_create.llm_config
+        if not llm_config:
             raise ValueError("llm_config is required")
+
+        reasoning = agent_create.reasoning if "reasoning" in agent_create.model_fields_set else None
+        embedding_config = agent_create.embedding_config if "embedding_config" in agent_create.model_fields_set else None
+        legacy_source_ids = agent_create.source_ids if "source_ids" in agent_create.model_fields_set else None
+        legacy_env_vars = (
+            agent_create.tool_exec_environment_variables
+            if "tool_exec_environment_variables" in agent_create.model_fields_set
+            else None
+        )
+        include_default_source = (
+            agent_create.include_default_source
+            if "include_default_source" in agent_create.model_fields_set
+            else False
+        )
 
         # For v1 agents, enforce sane defaults even when reasoning is omitted
         if agent_create.agent_type == AgentType.letta_v1_agent:
             # Claude 3.7/4 or OpenAI o1/o3/o4/gpt-5 or ZAI GLM-4.5+
             default_reasoning = (
-                LLMConfig.is_anthropic_reasoning_model(agent_create.llm_config)
-                or LLMConfig.is_openai_reasoning_model(agent_create.llm_config)
-                or LLMConfig.is_zai_reasoning_model(agent_create.llm_config)
+                LLMConfig.is_anthropic_reasoning_model(llm_config)
+                or LLMConfig.is_openai_reasoning_model(llm_config)
+                or LLMConfig.is_zai_reasoning_model(llm_config)
             )
-            agent_create.llm_config = LLMConfig.apply_reasoning_setting_to_config(
-                agent_create.llm_config,
-                agent_create.reasoning
-                if agent_create.reasoning is not None
-                else (
-                    agent_create.llm_config.enable_reasoner if agent_create.llm_config.enable_reasoner is not None else default_reasoning
-                ),
+            llm_config = LLMConfig.apply_reasoning_setting_to_config(
+                llm_config,
+                reasoning
+                if reasoning is not None
+                else (llm_config.enable_reasoner if llm_config.enable_reasoner is not None else default_reasoning),
                 agent_create.agent_type,
             )
+            agent_create.llm_config = llm_config
         else:
-            if agent_create.reasoning is not None:
-                agent_create.llm_config = LLMConfig.apply_reasoning_setting_to_config(
-                    agent_create.llm_config,
-                    agent_create.reasoning,
+            if reasoning is not None:
+                llm_config = LLMConfig.apply_reasoning_setting_to_config(
+                    llm_config,
+                    reasoning,
                     agent_create.agent_type,
                 )
+                agent_create.llm_config = llm_config
 
         # blocks
         block_ids = list(agent_create.block_ids or [])
@@ -412,7 +427,7 @@ class AgentManager:
                 # Remove `send_message` if it exists
                 tool_names.discard("send_message")
                 # NOTE: also overwriting inner_thoughts_in_kwargs to force False
-                agent_create.llm_config.put_inner_thoughts_in_kwargs = False
+                llm_config.put_inner_thoughts_in_kwargs = False
                 # NOTE: also overwrite initial message sequence to empty by default
                 if agent_create.initial_message_sequence is None:
                     agent_create.initial_message_sequence = []
@@ -429,13 +444,15 @@ class AgentManager:
         supplied_ids = set(agent_create.tool_ids or [])
 
         # Use folder_ids if provided, otherwise fall back to deprecated source_ids for backwards compatibility
-        source_ids = agent_create.folder_ids if agent_create.folder_ids else (agent_create.source_ids or [])
+        source_ids = list(agent_create.folder_ids or [])
+        if not source_ids and legacy_source_ids:
+            source_ids = list(legacy_source_ids)
 
         # Create default source if requested
-        if agent_create.include_default_source:
+        if include_default_source:
             default_source = PydanticSource(
                 name=f"{agent_create.name} External Data Source",
-                embedding_config=agent_create.embedding_config,
+                embedding_config=embedding_config,
             )
             created_source = await self.source_manager.create_source(default_source, actor)
             source_ids.append(created_source.id)
@@ -466,13 +483,13 @@ class AgentManager:
                 # Override include_base_tool_rules to False if model matches exclusion keywords and include_base_tool_rules is not explicitly set to True
                 if (
                     (
-                        self._should_exclude_model_from_base_tool_rules(agent_create.llm_config.model)
+                        self._should_exclude_model_from_base_tool_rules(llm_config.model)
                         and agent_create.include_base_tool_rules is None
                     )
                     and agent_create.agent_type != AgentType.sleeptime_agent
                 ) or agent_create.include_base_tool_rules is False:
                     agent_create.include_base_tool_rules = False
-                    logger.info(f"Overriding include_base_tool_rules to False for model: {agent_create.llm_config.model}")
+                    logger.info(f"Overriding include_base_tool_rules to False for model: {llm_config.model}")
                 else:
                     agent_create.include_base_tool_rules = True
 
@@ -488,19 +505,19 @@ class AgentManager:
                     tool_rules.append(RequiresApprovalToolRule(tool_name=tool_with_requires_approval))
 
                 if tool_rules:
-                    check_supports_structured_output(model=agent_create.llm_config.model, tool_rules=tool_rules)
+                    check_supports_structured_output(model=llm_config.model, tool_rules=tool_rules)
 
                 # Update agent's compaction settings with defaults if needed
                 from letta.services.summarizer.summarizer_config import CompactionSettings, get_default_summarizer_model
 
                 effective_compaction_settings = agent_create.compaction_settings
                 # Use provider_name if set, otherwise fall back to model_endpoint_type
-                provider_name = agent_create.llm_config.provider_name or agent_create.llm_config.model_endpoint_type
+                provider_name = llm_config.provider_name or llm_config.model_endpoint_type
                 default_model = get_default_summarizer_model(provider_name)
 
                 # Use agent's model handle as fallback
                 if not default_model:
-                    default_model = agent_create.llm_config.handle
+                    default_model = llm_config.handle
 
                 if effective_compaction_settings is None:
                     # If no settings provided, INITIALIZE with default model
@@ -519,8 +536,8 @@ class AgentManager:
                         system=agent_create.system,
                     ),
                     agent_type=agent_create.agent_type,
-                    llm_config=agent_create.llm_config,
-                    embedding_config=agent_create.embedding_config,
+                    llm_config=llm_config,
+                    embedding_config=embedding_config,
                     compaction_settings=effective_compaction_settings,
                     organization_id=actor.organization_id,
                     description=agent_create.description,
@@ -583,7 +600,7 @@ class AgentManager:
                 )
 
                 env_rows = []
-                agent_secrets = agent_create.secrets or agent_create.tool_exec_environment_variables
+                agent_secrets = agent_create.secrets or legacy_env_vars
 
                 if agent_secrets:
                     # Encrypt environment variable values concurrently (async to avoid blocking event loop)
